@@ -141,12 +141,13 @@ def fetch_hf_daily_papers(limit: int = 12) -> list[dict[str, str]]:
     return results
 
 
-def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
-    """从 GitHub 检索近期活跃的具身智能/机器人开源仓库。"""
-    since_date = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")
+def fetch_github_repos(limit: int = 6) -> list[dict[str, str]]:
+    """从 GitHub 检索近期新晋且活跃的具身智能/机器人开源仓库（排除老牌通用仓库）。"""
+    since_created = (datetime.now(timezone.utc) - timedelta(days=180)).strftime("%Y-%m-%d")
+    since_pushed = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")
     query = (
-        f'(embodied OR "vision-language-action" OR humanoid OR sim2real OR dexterous OR "world model") '
-        f"robot pushed:>{since_date}"
+        f'("embodied AI" OR "vision-language-action" OR "humanoid" OR "sim2real" OR "dexterous" OR "world action model") '
+        f"created:>{since_created} pushed:>{since_pushed}"
     )
     url = "https://api.github.com/search/repositories"
     headers = {
@@ -179,7 +180,7 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
                 "stars": str(item.get("stargazers_count", 0)),
                 "updated": (item.get("pushed_at") or "")[:10],
                 "url": item.get("html_url", ""),
-                "description": (item.get("description") or "").strip()[:300],
+                "description": (item.get("description") or "").strip()[:200],
             }
         )
     return repos
@@ -233,50 +234,64 @@ def build_prompt(
     industry_news: list[dict[str, str]],
     use_web_search: bool,
 ) -> str:
+    # 精简每条摘要长度，确保总 token 控制在 ~3000 以内，完美适配免费 GitHub Models 8K 上限
+    slim_arxiv = [
+        {"title": p["title"], "url": p["url"], "summary": p["summary"][:240]}
+        for p in arxiv_papers[:12]
+    ]
+    slim_hf = [
+        {"title": p["title"], "url": p["url"], "summary": p["summary"][:240]}
+        for p in hf_papers[:8]
+    ]
+    slim_gh = [
+        {"name": r["name"], "stars": r["stars"], "url": r["url"], "desc": r["description"][:160]}
+        for r in github_repos[:6]
+    ]
+    slim_news = [
+        {"title": n["title"], "url": n["url"]}
+        for n in industry_news[:6]
+    ]
+
     context_payload = json.dumps(
         {
             "date": today,
-            "arxiv_cs_ro": arxiv_papers[:20],
-            "huggingface_daily_papers": hf_papers[:10],
-            "github_active_repos": github_repos[:8],
-            "industry_news": industry_news[:8],
+            "arxiv_cs_ro": slim_arxiv,
+            "huggingface_daily_papers": slim_hf,
+            "github_new_repos": slim_gh,
+            "industry_news": slim_news,
         },
         ensure_ascii=False,
-        indent=2,
     )
 
     search_instruction = (
-        "你已开启 Google Search 联网搜索，请结合下方提供的实时数据，"
-        "同时补充检索过去 24–48 小时内的具身智能行业动态、产品发布（如人形机器人、灵巧手、大厂进展）与最新论文。"
+        "你已开启 Google Search 联网搜索，请结合下方实时素材，同时补充过去 24–48 小时的具身智能重磅行业动态。"
         if use_web_search
-        else "请严格基于下方提供的最新抓取数据整理内容，不要编造未出现的论文、仓库或链接。"
+        else "请严格基于下方提供的最新抓取素材撰写，全部翻译并提炼为地道简体中文，不得编造链接。"
     )
 
-    return f"""你是一位资深具身智能（Embodied AI）研究与产业分析师。请为我生成今天的《具身智能每日推荐（{today}）》，全程使用简体中文。
+    return f"""你是资深具身智能（Embodied AI）研究与产业分析师。请生成今天的《具身智能每日推荐（{today}）》，全程使用简体中文。
 
 {search_instruction}
 
-【覆盖方向】
-全面覆盖：VLA（视觉-语言-动作模型）、人形机器人、灵巧手与机器人操作（Manipulation）、世界模型（World Models）、Sim2Real、开源项目/基准测试，以及重要行业动态。
+【飞书卡片排版硬性要求（非常重要）】
+1. **绝对不要使用 `#`、`##`、`###` 标题语法**（飞书卡片不渲染 `#`，会显得很丑），请全部用 **加粗标题 + Emoji**！
+2. **绝对不要直接裸露粘贴 `http://` 或 `https://` 长链接**，所有链接必须写成 Markdown 短链接，例如 `[查看论文](URL)`、`[GitHub](URL)`、`[阅读报道](URL)`。
+3. 请严格按以下两段结构输出，两段之间用单独一行 `---` 分隔：
 
-【输出格式要求（Markdown）】
-1. 标题：`# 具身智能每日推荐（{today}）`
-2. 第一板块：`## 今日最值得读（Top Pick）`
-   - 必须从所有候选中**严格选出且仅选出 1 个**今天最值得读的论文、开源项目或行业重磅进展。
-   - 包含：
-     - **标题与来源**
-     - **核心问题与技术亮点**（2–3 点，精炼深入）
-     - **为什么今天最值得读**（点明突破性、行业意义或实操价值）
-     - **直达链接**（必须为真实可点击链接）
-3. 第二板块：`## 今日精选速览`
-   - 精选 4–6 条覆盖不同方向的最新内容，按方向小标题或加粗标签分类。
-   - 每条控制在 2–3 句话内：一句话核心要点 + 关键指标/亮点 + 原文链接。
-4. 总体风格：信息密度高、克制客观、适合在手机端（飞书/钉钉/企业微信）快速阅读，总字数控制在 900–1500 字左右。
+🏆 **今日最值得读（Top Pick）**
+**<论文/项目英文原名>**（附简短中文译名）
+- **核心亮点**：2–3 句讲透方法创新与关键指标
+- **为什么最值得读**：1–2 句点明突破性或产业/研究价值
+- **直达**：[查看原文](真实URL)
 
-【实时抓取的候选素材】
-```json
+---
+
+📌 **今日精选速览**
+（精选 4–6 条，覆盖 VLA / 世界模型 / 人形机器人 / 灵巧手 / Sim2Real / 开源项目 / 行业动态等不同方向，每条 1–2 句中文精炼总结 + 短链接）：
+- **【方向标签】标题中文概括**：一句话核心亮点与指标。[查看原文](真实URL)
+
+【候选素材】
 {context_payload}
-```
 """
 
 
@@ -367,27 +382,28 @@ def generate_fallback_digest(
     github_repos: list[dict[str, str]],
     industry_news: list[dict[str, str]],
 ) -> str:
-    """无模型或临时限流时的兜底规则生成，保证每日推送不中断。"""
+    """无模型或临时限流时的兜底规则生成，同样采用精致卡片排版（无 # 号、无裸链接）。"""
     top_item = (hf_papers[0] if hf_papers else None) or (arxiv_papers[0] if arxiv_papers else None)
-    lines = [f"# 具身智能每日推荐（{today}）", "", "## 今日最值得读（Top Pick）"]
+    lines = ["🏆 **今日最值得读（Top Pick）**"]
     if top_item:
-        lines.append(f"### {top_item['title']}")
+        lines.append(f"**{top_item['title']}**")
         lines.append(f"- **来源**：{top_item['source']}")
         if top_item.get("summary"):
-            lines.append(f"- **摘要**：{top_item['summary'][:260]}...")
-        lines.append(f"- **直达链接**：{top_item['url']}")
+            lines.append(f"- **摘要**：{top_item['summary'][:220]}...")
+        lines.append(f"- **直达**：[查看原文]({top_item['url']})")
     else:
         lines.append("今日暂无新抓取到的论文条目。")
 
-    lines.extend(["", "## 今日精选速览"])
+    lines.extend(["", "---", "", "📌 **今日精选速览**"])
     for p in arxiv_papers[:3]:
         if top_item and p["title"] == top_item["title"]:
             continue
-        lines.append(f"- **[arXiv]** {p['title']} — {p['url']}")
+        lines.append(f"- **【论文】** {p['title']} · [arXiv]({p['url']})")
     for r in github_repos[:2]:
-        lines.append(f"- **[开源]** `{r['name']}` (★{r['stars']})：{r['description']} — {r['url']}")
+        desc = r["description"][:90] + ("..." if len(r["description"]) > 90 else "")
+        lines.append(f"- **【开源】** `{r['name']}` (★{r['stars']})：{desc} · [GitHub]({r['url']})")
     for n in industry_news[:2]:
-        lines.append(f"- **[行业]** {n['title']} — {n['url']}")
+        lines.append(f"- **【行业】** {n['title']} · [阅读报道]({n['url']})")
     return "\n".join(lines)
 
 
@@ -455,19 +471,55 @@ def split_utf8_chunks(text: str, max_bytes: int = 3800) -> list[str]:
     return chunks
 
 
+def build_feishu_card(title: str, markdown_body: str) -> dict[str, Any]:
+    """将 Markdown 清洗并拆分为带分割线与页脚的高颜值飞书互动卡片。"""
+    cleaned_lines: list[str] = []
+    for raw_line in markdown_body.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("#"):
+            # 飞书卡片 markdown 不支持 # 标题，转换为加粗
+            heading = stripped.lstrip("#").strip()
+            if heading:
+                cleaned_lines.append(f"**{heading}**")
+        else:
+            cleaned_lines.append(raw_line)
+    cleaned_body = "\n".join(cleaned_lines).strip()
+
+    # 按 --- 分割为多个独立卡片区块，并用飞书原生 hr 分割线隔开
+    sections = [s.strip() for s in cleaned_body.split("\n---\n") if s.strip()]
+    elements: list[dict[str, Any]] = []
+    for idx, section in enumerate(sections):
+        if idx > 0:
+            elements.append({"tag": "hr"})
+        elements.append({"tag": "markdown", "content": section})
+
+    elements.append({"tag": "hr"})
+    elements.append(
+        {
+            "tag": "note",
+            "elements": [
+                {
+                    "tag": "plain_text",
+                    "content": "🤖 Embodied AI Daily · 覆盖 VLA / 人形机器人 / 灵巧手 / 世界模型 / Sim2Real / 开源与行业",
+                }
+            ],
+        }
+    )
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": f"🤖 {title}"},
+            "template": "indigo",
+        },
+        "elements": elements,
+    }
+
+
 def push_feishu(webhook_url: str, title: str, markdown_body: str, secret: str = "") -> None:
     payload: dict[str, Any] = {
         "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"tag": "plain_text", "content": title},
-                "template": "blue",
-            },
-            "elements": [
-                {"tag": "markdown", "content": markdown_body},
-            ],
-        },
+        "card": build_feishu_card(title, markdown_body),
     }
     if secret:
         ts = str(int(time.time()))
@@ -515,16 +567,7 @@ def push_feishu_app_dm(
 
     access_token = token_data["tenant_access_token"]
     id_type = infer_feishu_receive_id_type(receive_id, receive_id_type)
-    card = {
-        "config": {"wide_screen_mode": True},
-        "header": {
-            "title": {"tag": "plain_text", "content": title},
-            "template": "blue",
-        },
-        "elements": [
-            {"tag": "markdown", "content": markdown_body},
-        ],
-    }
+    card = build_feishu_card(title, markdown_body)
     msg_resp = requests.post(
         f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={id_type}",
         headers={
