@@ -141,13 +141,18 @@ def fetch_hf_daily_papers(limit: int = 12) -> list[dict[str, str]]:
     return results
 
 
-def fetch_github_repos(limit: int = 6) -> list[dict[str, str]]:
-    """从 GitHub 检索近期新晋且活跃的具身智能/机器人开源仓库（排除老牌通用仓库）。"""
-    since_created = (datetime.now(timezone.utc) - timedelta(days=180)).strftime("%Y-%m-%d")
-    since_pushed = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")
+EXCLUDED_GITHUB_REPOS = {
+    "commaai/openpilot",
+    "AtsushiSakai/PythonRobotics",
+}
+
+
+def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
+    """从 GitHub 检索近期活跃的具身智能/机器人开源仓库（仅排除极少数无关老库）。"""
+    since_pushed = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
     query = (
-        f'("embodied AI" OR "vision-language-action" OR "humanoid" OR "sim2real" OR "dexterous" OR "world action model") '
-        f"created:>{since_created} pushed:>{since_pushed}"
+        f'(embodied OR "vision-language-action" OR humanoid OR sim2real OR dexterous OR "world action") '
+        f"robot pushed:>{since_pushed}"
     )
     url = "https://api.github.com/search/repositories"
     headers = {
@@ -161,7 +166,7 @@ def fetch_github_repos(limit: int = 6) -> list[dict[str, str]]:
     try:
         resp = requests.get(
             url,
-            params={"q": query, "sort": "stars", "order": "desc", "per_page": limit},
+            params={"q": query, "sort": "updated", "order": "desc", "per_page": limit + 5},
             headers=headers,
             timeout=20,
         )
@@ -172,17 +177,22 @@ def fetch_github_repos(limit: int = 6) -> list[dict[str, str]]:
         return []
 
     repos: list[dict[str, str]] = []
-    for item in data.get("items", [])[:limit]:
+    for item in data.get("items", []):
+        full_name = item.get("full_name", "")
+        if not full_name or full_name in EXCLUDED_GITHUB_REPOS:
+            continue
         repos.append(
             {
                 "source": "GitHub",
-                "name": item.get("full_name", ""),
+                "name": full_name,
                 "stars": str(item.get("stargazers_count", 0)),
                 "updated": (item.get("pushed_at") or "")[:10],
                 "url": item.get("html_url", ""),
                 "description": (item.get("description") or "").strip()[:200],
             }
         )
+        if len(repos) >= limit:
+            break
     return repos
 
 
@@ -287,7 +297,7 @@ def build_prompt(
 ---
 
 📌 **今日精选速览**
-（精选 4–6 条，覆盖 VLA / 世界模型 / 人形机器人 / 灵巧手 / Sim2Real / 开源项目 / 行业动态等不同方向，每条 1–2 句中文精炼总结 + 短链接）：
+（按当天实际干货灵活挑选 5–8 条，覆盖论文 / 开源项目 / 行业动态等不同方向，每条 1–2 句中文精炼总结 + 短链接）：
 - **【方向标签】标题中文概括**：一句话核心亮点与指标。[查看原文](真实URL)
 
 【候选素材】
@@ -295,39 +305,45 @@ def build_prompt(
 """
 
 
-def generate_with_gemini(prompt: str) -> str:
+def generate_with_gemini(prompt: str) -> tuple[str, str]:
     from google import genai
     from google.genai import types
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key:
-        raise RuntimeError("缺少环境变量 GEMINI_API_KEY")
+        raise RuntimeError("未检测到 GEMINI_API_KEY")
 
     preferred = os.getenv("GEMINI_MODEL", "").strip()
-    candidates = list(
-        dict.fromkeys(
-            m
-            for m in [
-                preferred,
-                "gemini-2.5-pro",
-                "gemini-2.5-flash",
-            ]
-            if m
-        )
-    )
     enable_search = os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in ("1", "true", "yes")
 
-    client = genai.Client(api_key=api_key)
-    config = (
-        types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
-        if enable_search
-        else None
+    # 针对 AI Studio 免费项目：依次尝试旗舰联网 -> Flash 联网 -> Flash 纯总结 -> Flash-Lite 纯总结
+    plan: list[tuple[str, bool]] = []
+    if preferred:
+        if enable_search:
+            plan.append((preferred, True))
+        plan.append((preferred, False))
+    if enable_search:
+        plan.extend([("gemini-2.5-pro", True), ("gemini-2.5-flash", True)])
+    plan.extend(
+        [
+            ("gemini-2.5-flash", False),
+            ("gemini-2.5-flash-lite", False),
+            ("gemini-2.0-flash", False),
+        ]
     )
+    # 去重保序
+    plan = list(dict.fromkeys(plan))
 
+    client = genai.Client(api_key=api_key)
     last_err: Exception | None = None
-    for model in candidates:
+    for model, use_search in plan:
         try:
-            print(f"[INFO] 尝试 Gemini 模型: {model} (search={enable_search})")
+            print(f"[INFO] 尝试 Gemini 模型: {model} (search={use_search})")
+            config = (
+                types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
+                if use_search
+                else None
+            )
             response = client.models.generate_content(
                 model=model,
                 contents=prompt,
@@ -335,13 +351,14 @@ def generate_with_gemini(prompt: str) -> str:
             )
             text = (response.text or "").strip()
             if text:
-                print(f"[OK] Gemini 生成成功 ({model})")
-                return text
+                tag = f"{model}+search" if use_search else model
+                print(f"[OK] Gemini 生成成功 ({tag})")
+                return text, tag
         except Exception as exc:
-            print(f"[WARN] Gemini ({model}) 调用失败: {exc}", file=sys.stderr)
+            print(f"[WARN] Gemini ({model}, search={use_search}) 调用失败: {exc}", file=sys.stderr)
             last_err = exc
 
-    raise RuntimeError(f"Gemini 候选模型均调用失败: {last_err}")
+    raise RuntimeError(f"Gemini 调用失败: {last_err}")
 
 
 def generate_with_openai(prompt: str) -> str:
@@ -519,7 +536,7 @@ def split_utf8_chunks(text: str, max_bytes: int = 3800) -> list[str]:
     return chunks
 
 
-def build_feishu_card(title: str, markdown_body: str) -> dict[str, Any]:
+def build_feishu_card(title: str, markdown_body: str, footer_note: str = "") -> dict[str, Any]:
     """将 Markdown 清洗并拆分为带分割线与页脚的高颜值飞书互动卡片。"""
     cleaned_lines: list[str] = []
     for raw_line in markdown_body.splitlines():
@@ -541,16 +558,15 @@ def build_feishu_card(title: str, markdown_body: str) -> dict[str, Any]:
             elements.append({"tag": "hr"})
         elements.append({"tag": "markdown", "content": section})
 
+    note_text = "🤖 Embodied AI Daily · VLA / 人形机器人 / 灵巧手 / 世界模型 / Sim2Real"
+    if footer_note:
+        note_text = f"{note_text} · {footer_note}"
+
     elements.append({"tag": "hr"})
     elements.append(
         {
             "tag": "note",
-            "elements": [
-                {
-                    "tag": "plain_text",
-                    "content": "🤖 Embodied AI Daily · 覆盖 VLA / 人形机器人 / 灵巧手 / 世界模型 / Sim2Real / 开源与行业",
-                }
-            ],
+            "elements": [{"tag": "plain_text", "content": note_text}],
         }
     )
 
@@ -564,10 +580,12 @@ def build_feishu_card(title: str, markdown_body: str) -> dict[str, Any]:
     }
 
 
-def push_feishu(webhook_url: str, title: str, markdown_body: str, secret: str = "") -> None:
+def push_feishu(
+    webhook_url: str, title: str, markdown_body: str, secret: str = "", footer_note: str = ""
+) -> None:
     payload: dict[str, Any] = {
         "msg_type": "interactive",
-        "card": build_feishu_card(title, markdown_body),
+        "card": build_feishu_card(title, markdown_body, footer_note=footer_note),
     }
     if secret:
         ts = str(int(time.time()))
@@ -601,6 +619,7 @@ def push_feishu_app_dm(
     title: str,
     markdown_body: str,
     receive_id_type: str = "",
+    footer_note: str = "",
 ) -> None:
     """使用飞书自建应用机器人直接私聊（或指定 chat_id）发送卡片消息。"""
     token_resp = requests.post(
@@ -615,7 +634,7 @@ def push_feishu_app_dm(
 
     access_token = token_data["tenant_access_token"]
     id_type = infer_feishu_receive_id_type(receive_id, receive_id_type)
-    card = build_feishu_card(title, markdown_body)
+    card = build_feishu_card(title, markdown_body, footer_note=footer_note)
     msg_resp = requests.post(
         f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={id_type}",
         headers={
@@ -673,7 +692,7 @@ def push_wecom(webhook_url: str, markdown_body: str) -> None:
             raise RuntimeError(f"企业微信推送失败 (第 {idx}/{total} 段): {data}")
 
 
-def send_to_webhook(today: str, markdown_body: str) -> None:
+def send_to_webhook(today: str, markdown_body: str, footer_note: str = "") -> None:
     title = f"具身智能每日推荐（{today}）"
 
     # 方式一（优先）：飞书自建应用机器人直发私聊（无需建群）
@@ -688,6 +707,7 @@ def send_to_webhook(today: str, markdown_body: str) -> None:
             title=title,
             markdown_body=markdown_body,
             receive_id_type=os.getenv("FEISHU_RECEIVE_ID_TYPE", ""),
+            footer_note=footer_note,
         )
         print("[OK] 已通过飞书应用机器人直接推送卡片消息")
         return
@@ -701,7 +721,7 @@ def send_to_webhook(today: str, markdown_body: str) -> None:
     secret = os.getenv("WEBHOOK_SECRET", "").strip()
 
     if webhook_type == "feishu":
-        push_feishu(webhook_url, title, markdown_body, secret=secret)
+        push_feishu(webhook_url, title, markdown_body, secret=secret, footer_note=footer_note)
     elif webhook_type == "dingtalk":
         push_dingtalk(webhook_url, title, markdown_body, secret=secret)
     elif webhook_type == "wecom":
@@ -766,20 +786,26 @@ def main() -> None:
     )
 
     print(f"[INFO] 使用生成引擎: {provider}")
+    footer_note = ""
     try:
         if provider == "gemini":
-            digest = generate_with_gemini(prompt)
+            digest, model_tag = generate_with_gemini(prompt)
+            footer_note = f"Powered by {model_tag}"
         elif provider == "openai":
             digest = generate_with_openai(prompt)
+            footer_note = f"Powered by {os.getenv('OPENAI_MODEL', 'openai')}"
         elif provider == "github":
             digest = generate_with_github_models(prompt)
+            footer_note = "Powered by GitHub Models"
         elif provider == "fallback":
             digest = generate_fallback_digest(today, arxiv_papers, hf_papers, github_repos, industry_news)
+            footer_note = "未配置 GEMINI_API_KEY（纯抓取模式）"
         else:
-            raise ValueError(f"不支持的 LLM_PROVIDER: {provider}（可选 github / gemini / openai / fallback）")
+            raise ValueError(f"不支持的 LLM_PROVIDER: {provider}（可选 gemini / openai / fallback）")
     except Exception as exc:
         print(f"[WARN] 模型生成失败 ({exc})，已自动切换规则兜底模式", file=sys.stderr)
         digest = generate_fallback_digest(today, arxiv_papers, hf_papers, github_repos, industry_news)
+        footer_note = f"模型回退：{str(exc)[:60]}"
 
     if args.dry_run:
         with open("digest_preview.md", "w", encoding="utf-8") as f:
@@ -788,7 +814,7 @@ def main() -> None:
         print(digest)
         return
 
-    send_to_webhook(today, digest)
+    send_to_webhook(today, digest, footer_note=footer_note)
 
 
 if __name__ == "__main__":
