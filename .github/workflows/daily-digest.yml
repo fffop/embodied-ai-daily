@@ -29,7 +29,12 @@ jobs:
 
       - name: Generate and push Embodied AI Daily Digest
         env:
-          # 必填：飞书 / 钉钉 / 企业微信机器人 Webhook
+          # 方式一（推荐，直接私聊推给你，无需建群）：飞书自建应用机器人
+          FEISHU_APP_ID: ${{ secrets.FEISHU_APP_ID }}
+          FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
+          FEISHU_RECEIVE_ID: ${{ secrets.FEISHU_RECEIVE_ID }}
+          FEISHU_RECEIVE_ID_TYPE: ${{ vars.FEISHU_RECEIVE_ID_TYPE || '' }}
+          # 方式二（可选）：飞书 / 钉钉 / 企业微信群机器人 Webhook
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           WEBHOOK_TYPE: ${{ vars.WEBHOOK_TYPE || '' }}

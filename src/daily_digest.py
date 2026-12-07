@@ -481,6 +481,69 @@ def push_feishu(webhook_url: str, title: str, markdown_body: str, secret: str = 
         raise RuntimeError(f"飞书推送失败: {data}")
 
 
+def infer_feishu_receive_id_type(receive_id: str, explicit_type: str = "") -> str:
+    if explicit_type:
+        return explicit_type.strip()
+    rid = receive_id.strip()
+    if rid.startswith("ou_"):
+        return "open_id"
+    if rid.startswith("oc_"):
+        return "chat_id"
+    if "@" in rid:
+        return "email"
+    return "user_id"
+
+
+def push_feishu_app_dm(
+    app_id: str,
+    app_secret: str,
+    receive_id: str,
+    title: str,
+    markdown_body: str,
+    receive_id_type: str = "",
+) -> None:
+    """使用飞书自建应用机器人直接私聊（或指定 chat_id）发送卡片消息。"""
+    token_resp = requests.post(
+        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        json={"app_id": app_id, "app_secret": app_secret},
+        timeout=20,
+    )
+    token_resp.raise_for_status()
+    token_data = token_resp.json()
+    if token_data.get("code", 0) != 0 or not token_data.get("tenant_access_token"):
+        raise RuntimeError(f"获取飞书 tenant_access_token 失败: {token_data}")
+
+    access_token = token_data["tenant_access_token"]
+    id_type = infer_feishu_receive_id_type(receive_id, receive_id_type)
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "blue",
+        },
+        "elements": [
+            {"tag": "markdown", "content": markdown_body},
+        ],
+    }
+    msg_resp = requests.post(
+        f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={id_type}",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json; charset=utf-8",
+        },
+        json={
+            "receive_id": receive_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        },
+        timeout=20,
+    )
+    msg_resp.raise_for_status()
+    msg_data = msg_resp.json()
+    if msg_data.get("code", 0) != 0:
+        raise RuntimeError(f"飞书应用机器人私聊推送失败: {msg_data}")
+
+
 def push_dingtalk(webhook_url: str, title: str, markdown_body: str, secret: str = "") -> None:
     target_url = webhook_url
     if secret:
@@ -520,13 +583,31 @@ def push_wecom(webhook_url: str, markdown_body: str) -> None:
 
 
 def send_to_webhook(today: str, markdown_body: str) -> None:
+    title = f"具身智能每日推荐（{today}）"
+
+    # 方式一（优先）：飞书自建应用机器人直发私聊（无需建群）
+    feishu_app_id = os.getenv("FEISHU_APP_ID", "").strip()
+    feishu_app_secret = os.getenv("FEISHU_APP_SECRET", "").strip()
+    feishu_receive_id = os.getenv("FEISHU_RECEIVE_ID", "").strip()
+    if feishu_app_id and feishu_app_secret and feishu_receive_id:
+        push_feishu_app_dm(
+            app_id=feishu_app_id,
+            app_secret=feishu_app_secret,
+            receive_id=feishu_receive_id,
+            title=title,
+            markdown_body=markdown_body,
+            receive_id_type=os.getenv("FEISHU_RECEIVE_ID_TYPE", ""),
+        )
+        print("[OK] 已通过飞书应用机器人直接推送卡片消息")
+        return
+
+    # 方式二：飞书 / 钉钉 / 企业微信群机器人 Webhook
     webhook_url = os.getenv("WEBHOOK_URL", "").strip()
     if not webhook_url:
-        raise RuntimeError("缺少环境变量 WEBHOOK_URL")
+        raise RuntimeError("请配置飞书应用推送（FEISHU_APP_ID + FEISHU_APP_SECRET + FEISHU_RECEIVE_ID）或群机器人 WEBHOOK_URL")
 
     webhook_type = detect_webhook_type(webhook_url, os.getenv("WEBHOOK_TYPE", ""))
     secret = os.getenv("WEBHOOK_SECRET", "").strip()
-    title = f"具身智能每日推荐（{today}）"
 
     if webhook_type == "feishu":
         push_feishu(webhook_url, title, markdown_body, secret=secret)
@@ -541,13 +622,16 @@ def run_self_test() -> None:
     assert detect_webhook_type("https://open.feishu.cn/open-apis/bot/v2/hook/abc") == "feishu"
     assert detect_webhook_type("https://oapi.dingtalk.com/robot/send?access_token=abc") == "dingtalk"
     assert detect_webhook_type("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc") == "wecom"
+    assert infer_feishu_receive_id_type("ou_123456") == "open_id"
+    assert infer_feishu_receive_id_type("oc_123456") == "chat_id"
+    assert infer_feishu_receive_id_type("user@example.com") == "email"
     assert len(sign_feishu("1700000000", "test-secret")) > 20
     assert len(sign_dingtalk("1700000000000", "test-secret")) > 20
     sample = ("这是一段用于测试企业微信分段发送的具身智能日报内容。\n" * 120).strip()
     chunks = split_utf8_chunks(sample, max_bytes=3800)
     assert len(chunks) >= 2
     assert all(len(c.encode("utf-8")) <= 3800 for c in chunks)
-    print("[PASS] 自检通过：Webhook 平台识别、飞书/钉钉加签、企业微信长文本分段均正常。")
+    print("[PASS] 自检通过：飞书应用私聊、Webhook 平台识别、飞书/钉钉加签、企业微信长文本分段均正常。")
 
 
 def main() -> None:
