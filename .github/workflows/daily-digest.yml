@@ -8,12 +8,13 @@ on:
     - cron: '0 16 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+  models: read
+
 jobs:
   run-digest:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      models: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,17 +39,17 @@ jobs:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           WEBHOOK_TYPE: ${{ vars.WEBHOOK_TYPE || '' }}
-          # 默认自动使用内置 GITHUB_TOKEN 调用免费 GitHub Models，无需申请任何大模型 Key
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_MODEL: ${{ vars.GITHUB_MODEL || 'openai/gpt-4o-mini' }}
-          # 以下均为可选：如以后想切换 Gemini 或自定义 OpenAI 兼容模型时再填
-          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}
+          # 大模型配置（推荐：AI Studio 未绑卡免费项目 Key，优先 gemini-2.5-pro，自动回退 gemini-2.5-flash）
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-pro' }}
           GEMINI_ENABLE_SEARCH: ${{ vars.GEMINI_ENABLE_SEARCH || 'true' }}
+          # 备选：自定义 OpenAI 兼容模型（如 OpenRouter / DeepSeek）
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || '' }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL || '' }}
+          # 供 GitHub 开源仓库检索提高速率限制
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 日期显示时区偏移（默认 -7 为美国山地时间；北京时间请设为 8）
           TZ_OFFSET_HOURS: ${{ vars.TZ_OFFSET_HOURS || '-7' }}
         run: python src/daily_digest.py

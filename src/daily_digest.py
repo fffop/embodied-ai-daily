@@ -303,7 +303,18 @@ def generate_with_gemini(prompt: str) -> str:
     if not api_key:
         raise RuntimeError("缺少环境变量 GEMINI_API_KEY")
 
-    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    preferred = os.getenv("GEMINI_MODEL", "").strip()
+    candidates = list(
+        dict.fromkeys(
+            m
+            for m in [
+                preferred,
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+            ]
+            if m
+        )
+    )
     enable_search = os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in ("1", "true", "yes")
 
     client = genai.Client(api_key=api_key)
@@ -312,15 +323,25 @@ def generate_with_gemini(prompt: str) -> str:
         if enable_search
         else None
     )
-    response = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=config,
-    )
-    text = (response.text or "").strip()
-    if not text:
-        raise RuntimeError("Gemini 返回内容为空")
-    return text
+
+    last_err: Exception | None = None
+    for model in candidates:
+        try:
+            print(f"[INFO] 尝试 Gemini 模型: {model} (search={enable_search})")
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=config,
+            )
+            text = (response.text or "").strip()
+            if text:
+                print(f"[OK] Gemini 生成成功 ({model})")
+                return text
+        except Exception as exc:
+            print(f"[WARN] Gemini ({model}) 调用失败: {exc}", file=sys.stderr)
+            last_err = exc
+
+    raise RuntimeError(f"Gemini 候选模型均调用失败: {last_err}")
 
 
 def generate_with_openai(prompt: str) -> str:
@@ -356,23 +377,50 @@ def generate_with_github_models(prompt: str) -> str:
     if not token:
         raise RuntimeError("缺少 GITHUB_TOKEN（在 GitHub Actions 中会自动注入）")
 
-    model = os.getenv("GITHUB_MODEL", "openai/gpt-4o-mini").strip()
+    preferred = os.getenv("GITHUB_MODEL", "").strip()
+    candidates = [
+        m
+        for m in [
+            preferred,
+            "openai/gpt-4.1-mini",
+            "openai/gpt-4o-mini",
+            "openai/gpt-4.1-nano",
+            "deepseek/DeepSeek-V3-0324",
+        ]
+        if m
+    ]
+    # 去重保序
+    candidates = list(dict.fromkeys(candidates))
+
     client = OpenAI(
         api_key=token,
         base_url="https://models.github.ai/inference",
     )
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": "你是资深具身智能研究员，擅长用简洁高密度的简体中文撰写每日技术与行业简报。"},
-            {"role": "user", "content": prompt},
-        ],
-        temperature=0.4,
-    )
-    text = (resp.choices[0].message.content or "").strip()
-    if not text:
-        raise RuntimeError("GitHub Models 返回内容为空")
-    return text
+    last_err: Exception | None = None
+    for model in candidates:
+        try:
+            print(f"[INFO] 尝试 GitHub Models: {model}")
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你是资深具身智能研究员，擅长用简洁高密度的简体中文撰写适合飞书卡片阅读的每日技术与行业简报。",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.4,
+                max_tokens=1600,
+            )
+            text = (resp.choices[0].message.content or "").strip()
+            if text:
+                print(f"[OK] GitHub Models 生成成功 ({model})")
+                return text
+        except Exception as exc:
+            print(f"[WARN] GitHub Models ({model}) 调用失败: {exc}", file=sys.stderr)
+            last_err = exc
+
+    raise RuntimeError(f"GitHub Models 所有候选模型均调用失败: {last_err}")
 
 
 def generate_fallback_digest(
@@ -705,8 +753,6 @@ def main() -> None:
             provider = "gemini"
         elif os.getenv("OPENAI_API_KEY", "").strip():
             provider = "openai"
-        elif os.getenv("GITHUB_TOKEN", "").strip():
-            provider = "github"
         else:
             provider = "fallback"
 
