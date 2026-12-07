@@ -309,7 +309,7 @@ import re
 
 
 def discover_gemini_models(api_key: str) -> list[str]:
-    """直接调用 Gemini REST ListModels 获取当前 Key 真实支持 generateContent 的文本模型，按最新旗舰 + Flash 合理排序。"""
+    """直接调用 Gemini REST ListModels 获取当前 Key 真实支持 generateContent 的全部文本模型（含 gemma-3 兜底），不截断。"""
     excluded = (
         "embedding",
         "imagen",
@@ -324,6 +324,8 @@ def discover_gemini_models(api_key: str) -> list[str]:
         "vision",
         "deep-research",
         "customtools",
+        "bisheng",
+        "learnlm",
     )
     found: list[str] = []
     try:
@@ -339,7 +341,7 @@ def discover_gemini_models(api_key: str) -> list[str]:
                 continue
             name = (m.get("name") or "").removeprefix("models/")
             lower = name.lower()
-            if "gemini" not in lower:
+            if "gemini" not in lower and "gemma-3" not in lower:
                 continue
             if any(bad in lower for bad in excluded):
                 continue
@@ -350,30 +352,35 @@ def discover_gemini_models(api_key: str) -> list[str]:
 
     def ver_key(model_name: str) -> tuple[float, int, str]:
         lower = model_name.lower()
-        match = re.search(r"gemini-(\d+(?:\.\d+)?)", lower)
+        match = re.search(r"(?:gemini|gemma)-(\d+(?:\.\d+)?)", lower)
         ver = float(match.group(1)) if match else 0.0
         is_stable = 0 if ("exp" in lower or "preview" in lower) else 1
         return (ver, is_stable, model_name)
 
-    pro_models = sorted(
-        [m for m in found if "flash" not in m.lower() and "lite" not in m.lower()],
+    flash_models = sorted(
+        [m for m in found if "gemini" in m.lower() and "flash" in m.lower() and "lite" not in m.lower()],
         key=ver_key,
         reverse=True,
     )
-    flash_models = sorted(
-        [m for m in found if "flash" in m.lower() and "lite" not in m.lower()],
+    pro_models = sorted(
+        [m for m in found if "gemini" in m.lower() and "flash" not in m.lower() and "lite" not in m.lower()],
         key=ver_key,
         reverse=True,
     )
     lite_models = sorted(
-        [m for m in found if "lite" in m.lower()],
+        [m for m in found if "gemini" in m.lower() and "lite" in m.lower()],
+        key=ver_key,
+        reverse=True,
+    )
+    gemma_models = sorted(
+        [m for m in found if "gemma-3" in m.lower() and ("27b" in m.lower() or "12b" in m.lower())],
         key=ver_key,
         reverse=True,
     )
 
-    # 交错选取：先试最新旗舰(最多2个)，立刻紧跟最新 Flash(最多4个)，最后 Lite(最多2个)，确保免费层必通且最聪明
-    ordered = list(dict.fromkeys([*pro_models[:2], *flash_models[:4], *lite_models[:2]]))
-    print(f"[INFO] 发现支持 generateContent 的 Gemini 模型共 {len(found)} 个，优选队列: {ordered}")
+    # 全部纳入候选不截断：最新 Flash -> 最新 Pro -> 全部 Lite -> Gemma-3-27b/12b（免费层配额极高）
+    ordered = list(dict.fromkeys([*flash_models, *pro_models[:3], *lite_models, *gemma_models]))
+    print(f"[INFO] 发现支持 generateContent 的文本模型共 {len(found)} 个，完整尝试队列 ({len(ordered)}): {ordered}")
     return ordered
 
 
@@ -391,21 +398,20 @@ def generate_with_gemini(prompt: str) -> tuple[str, str]:
     discovered = discover_gemini_models(api_key)
     models = list(dict.fromkeys(m for m in [preferred, *discovered] if m))
     if not models:
-        raise RuntimeError("当前 GEMINI_API_KEY 未查询到任何支持 generateContent 的 Gemini 模型")
+        raise RuntimeError("当前 GEMINI_API_KEY 未查询到任何支持 generateContent 的模型")
 
     client = genai.Client(api_key=api_key)
     plan: list[tuple[str, bool]] = []
-    # 先用联网搜索试前 2 个最佳模型，再不带搜索依次尝试所有优选模型
-    if enable_search:
-        for m in models[:2]:
-            plan.append((m, True))
+    # 先试第 1 个 Flash 联网版，随后直接不带联网遍历全部免费可用模型，避免 Grounding 独立配额限制
+    if enable_search and models and "gemini" in models[0].lower():
+        plan.append((models[0], True))
     for m in models:
         plan.append((m, False))
 
     errors: list[str] = []
     for model, use_search in plan:
         try:
-            print(f"[INFO] 尝试 Gemini 模型: {model} (search={use_search})")
+            print(f"[INFO] 尝试模型: {model} (search={use_search})")
             config = (
                 types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())])
                 if use_search
@@ -419,14 +425,15 @@ def generate_with_gemini(prompt: str) -> tuple[str, str]:
             text = (response.text or "").strip()
             if text:
                 tag = f"{model}+search" if use_search else model
-                print(f"[OK] Gemini 生成成功 ({tag})")
+                print(f"[OK] 生成成功 ({tag})")
                 return text, tag
         except Exception as exc:
             short_err = str(exc).splitlines()[0][:80]
-            print(f"[WARN] Gemini ({model}, search={use_search}) 调用失败: {exc}", file=sys.stderr)
+            print(f"[WARN] 模型 ({model}, search={use_search}) 调用失败: {exc}", file=sys.stderr)
             errors.append(f"{model}:{short_err}")
+            time.sleep(0.5)
 
-    raise RuntimeError(" | ".join(errors[:2]))
+    raise RuntimeError(f"共尝试{len(plan)}次均失败，最后:{errors[-1] if errors else 'unknown'}")
 
 
 def generate_with_openai(prompt: str) -> str:
