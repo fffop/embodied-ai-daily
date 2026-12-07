@@ -196,44 +196,53 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
     return repos
 
 
-def fetch_industry_news(limit: int = 8) -> list[dict[str, str]]:
-    """通过免费 RSS 抓取具身智能/人形机器人最新行业动态。"""
-    url = "https://news.google.com/rss/search"
-    params = {
-        "q": '("embodied AI" OR "humanoid robot" OR "dexterous manipulation" OR "VLA robot") when:3d',
-        "hl": "en-US",
-        "gl": "US",
-        "ceid": "US:en",
-    }
-    try:
-        resp = requests.get(
-            url,
-            params=params,
-            timeout=20,
-            headers={"User-Agent": "embodied-ai-daily/1.0"},
-        )
-        resp.raise_for_status()
-        root = ET.fromstring(resp.text)
-    except Exception as exc:
-        print(f"[WARN] 行业新闻 RSS 抓取失败: {exc}", file=sys.stderr)
-        return []
-
+def fetch_industry_news(limit: int = 12) -> list[dict[str, str]]:
+    """通过免费 RSS 同时抓取英文 + 中文具身智能/人形机器人最新行业动态。"""
+    queries = [
+        {
+            "q": '("embodied AI" OR "humanoid robot" OR "dexterous manipulation" OR "VLA robot" OR "Physical Intelligence") when:3d',
+            "hl": "en-US",
+            "gl": "US",
+            "ceid": "US:en",
+            "tag": "海外行业",
+        },
+        {
+            "q": '("具身智能" OR "人形机器人" OR "灵巧手" OR "世界模型 机器人") when:3d',
+            "hl": "zh-CN",
+            "gl": "CN",
+            "ceid": "CN:zh-Hans",
+            "tag": "国内行业",
+        },
+    ]
     news: list[dict[str, str]] = []
-    for item in root.findall("./channel/item")[:limit]:
-        title = " ".join((item.findtext("title") or "").split())
-        link = (item.findtext("link") or "").strip()
-        pub_date = (item.findtext("pubDate") or "").strip()
-        if not title or not link:
-            continue
-        news.append(
-            {
-                "source": "Industry News",
-                "title": title,
-                "date": pub_date[:16],
-                "url": link,
-            }
-        )
-    return news
+    per_source = max(4, limit // 2)
+    for cfg in queries:
+        try:
+            resp = requests.get(
+                "https://news.google.com/rss/search",
+                params={"q": cfg["q"], "hl": cfg["hl"], "gl": cfg["gl"], "ceid": cfg["ceid"]},
+                timeout=20,
+                headers={"User-Agent": "embodied-ai-daily/1.0"},
+            )
+            resp.raise_for_status()
+            root = ET.fromstring(resp.text)
+            for item in root.findall("./channel/item")[:per_source]:
+                title = " ".join((item.findtext("title") or "").split())
+                link = (item.findtext("link") or "").strip()
+                pub_date = (item.findtext("pubDate") or "").strip()
+                if not title or not link:
+                    continue
+                news.append(
+                    {
+                        "source": cfg["tag"],
+                        "title": title,
+                        "date": pub_date[:16],
+                        "url": link,
+                    }
+                )
+        except Exception as exc:
+            print(f"[WARN] 行业新闻 RSS ({cfg['tag']}) 抓取失败: {exc}", file=sys.stderr)
+    return news[:limit]
 
 
 def build_prompt(
@@ -244,22 +253,21 @@ def build_prompt(
     industry_news: list[dict[str, str]],
     use_web_search: bool,
 ) -> str:
-    # 精简每条摘要长度，确保总 token 控制在 ~3000 以内，完美适配免费 GitHub Models 8K 上限
     slim_arxiv = [
-        {"title": p["title"], "url": p["url"], "summary": p["summary"][:240]}
-        for p in arxiv_papers[:12]
+        {"title": p["title"], "authors": p["authors"], "url": p["url"], "summary": p["summary"][:380]}
+        for p in arxiv_papers[:22]
     ]
     slim_hf = [
-        {"title": p["title"], "url": p["url"], "summary": p["summary"][:240]}
-        for p in hf_papers[:8]
+        {"title": p["title"], "upvotes": p.get("upvotes", ""), "url": p["url"], "summary": p["summary"][:380]}
+        for p in hf_papers[:12]
     ]
     slim_gh = [
-        {"name": r["name"], "stars": r["stars"], "url": r["url"], "desc": r["description"][:160]}
-        for r in github_repos[:6]
+        {"name": r["name"], "stars": r["stars"], "url": r["url"], "desc": r["description"][:200]}
+        for r in github_repos[:10]
     ]
     slim_news = [
-        {"title": n["title"], "url": n["url"]}
-        for n in industry_news[:6]
+        {"source": n["source"], "title": n["title"], "url": n["url"]}
+        for n in industry_news[:12]
     ]
 
     context_payload = json.dumps(
@@ -267,38 +275,58 @@ def build_prompt(
             "date": today,
             "arxiv_cs_ro": slim_arxiv,
             "huggingface_daily_papers": slim_hf,
-            "github_new_repos": slim_gh,
+            "github_active_repos": slim_gh,
             "industry_news": slim_news,
         },
         ensure_ascii=False,
     )
 
     search_instruction = (
-        "你已开启 Google Search 联网搜索，请结合下方实时素材，同时补充过去 24–48 小时的具身智能重磅行业动态。"
+        "你已开启 Google Search 联网搜索，请结合下方实时素材，同时补充过去 24–48 小时的具身智能重磅行业动态、新论文与开源发布。"
         if use_web_search
-        else "请严格基于下方提供的最新抓取素材撰写，全部翻译并提炼为地道简体中文，不得编造链接。"
+        else "请充分挖掘下方提供的多源素材撰写高密度中文专业日报，不得编造链接。"
     )
 
-    return f"""你是资深具身智能（Embodied AI）研究与产业分析师。请生成今天的《具身智能每日推荐（{today}）》，全程使用简体中文。
+    return f"""你是资深具身智能（Embodied AI）研究与产业首席分析师。请生成今天的《具身智能每日推荐（{today}）》，全程使用简体中文，内容要**丰富、硬核、有洞察力**（总字数约 1800–2600 字，像一份高质量的每日研究内参）。
 
 {search_instruction}
 
-【飞书卡片排版硬性要求（非常重要）】
-1. **绝对不要使用 `#`、`##`、`###` 标题语法**（飞书卡片不渲染 `#`，会显得很丑），请全部用 **加粗标题 + Emoji**！
-2. **绝对不要直接裸露粘贴 `http://` 或 `https://` 长链接**，所有链接必须写成 Markdown 短链接，例如 `[查看论文](URL)`、`[GitHub](URL)`、`[阅读报道](URL)`。
-3. 请严格按以下两段结构输出，两段之间用单独一行 `---` 分隔：
+【飞书卡片排版硬性要求】
+1. **绝对不要使用 `#`、`##`、`###` 标题语法**（飞书卡片不渲染 `#`），全部用 **加粗标题 + Emoji**。
+2. **绝对不要直接裸露粘贴 `http://` 或 `https://` 长链接**，所有链接必须写成 Markdown 短链接，例如 `[论文原文](URL)`、`[GitHub](URL)`、`[阅读报道](URL)`。
+3. 严格按以下五大板块输出，板块之间用单独一行 `---` 分隔：
 
 🏆 **今日最值得读（Top Pick）**
-**<论文/项目英文原名>**（附简短中文译名）
-- **核心亮点**：2–3 句讲透方法创新与关键指标
-- **为什么最值得读**：1–2 句点明突破性或产业/研究价值
+（从全部候选中严格选出且仅选出 1 个今天最重磅的论文/项目，做深度精读）
+**<英文原名>**（中文译名）
+- **背景与痛点**：点明它直击当前具身智能的什么核心瓶颈
+- **核心方法**：2–3 句讲透架构设计、训练范式或算法创新
+- **关键结果**：给出具体实验数据、效率提升或实机/仿真表现
+- **为什么今天最值得读**：点明对后续研究或工程落地的启发价值
 - **直达**：[查看原文](真实URL)
 
 ---
 
-📌 **今日精选速览**
-（按当天实际干货灵活挑选 5–8 条，覆盖论文 / 开源项目 / 行业动态等不同方向，每条 1–2 句中文精炼总结 + 短链接）：
-- **【方向标签】标题中文概括**：一句话核心亮点与指标。[查看原文](真实URL)
+📄 **前沿论文速览（4–6 篇）**
+（尽量覆盖 VLA、世界模型、人形机器人控制、灵巧手/操作、Sim2Real、数据/基准等不同方向，每篇 2–3 句干货解读，讲清方法 + 亮点/指标）：
+- **【方向】中文概括标题（英文简称）**：核心方法与亮点解读。[arXiv / HF](真实URL)
+
+---
+
+💻 **开源项目与工具（2–4 个）**
+（挑选具身智能/机器人开发者真正用得上的开源框架、算法或代码库，标明星标数、核心用途与亮点）：
+- **`仓库名` (★星标)**：功能与技术亮点简评。[GitHub](真实URL)
+
+---
+
+🌍 **国内外行业与大厂动态（3–4 条）**
+（兼顾海外与国内具身智能动态：人形机器人进展、灵巧手、大厂发布、融资或供应链新闻，每条说清事件 + 影响）：
+- **【海外/国内】事件标题**：核心进展与行业解读。[阅读报道](真实URL)
+
+---
+
+💡 **今日一句话趋势**
+用 1–2 句精炼总结今天论文与行业动态折射出的共性技术/产业信号。
 
 【候选素材】
 {context_payload}
@@ -833,10 +861,10 @@ def main() -> None:
     today = get_today_str()
     print(f"[INFO] 开始生成 {today} 具身智能每日推荐...")
 
-    arxiv_papers = fetch_arxiv_papers(max_results=25)
-    hf_papers = fetch_hf_daily_papers(limit=12)
-    github_repos = fetch_github_repos(limit=8)
-    industry_news = fetch_industry_news(limit=8)
+    arxiv_papers = fetch_arxiv_papers(max_results=35)
+    hf_papers = fetch_hf_daily_papers(limit=15)
+    github_repos = fetch_github_repos(limit=12)
+    industry_news = fetch_industry_news(limit=12)
     print(
         f"[INFO] 抓取完成: arXiv={len(arxiv_papers)}, HF={len(hf_papers)}, "
         f"GitHub={len(github_repos)}, News={len(industry_news)}"
