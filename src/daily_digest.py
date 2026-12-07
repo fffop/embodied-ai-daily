@@ -308,8 +308,8 @@ def build_prompt(
 import re
 
 
-def discover_gemini_models(client: Any) -> list[str]:
-    """动态查询当前 API Key 可用的最新 Gemini 文本生成模型，并按版本与能力排序。"""
+def discover_gemini_models(api_key: str) -> list[str]:
+    """直接调用 Gemini REST ListModels 获取当前 Key 真实支持 generateContent 的文本模型，按最新旗舰 + Flash 合理排序。"""
     excluded = (
         "embedding",
         "imagen",
@@ -320,43 +320,61 @@ def discover_gemini_models(client: Any) -> list[str]:
         "computer-use",
         "aqa",
         "robotics",
-        "vision",
         "image",
+        "vision",
+        "deep-research",
+        "customtools",
     )
     found: list[str] = []
     try:
-        for m in client.models.list():
-            name = (getattr(m, "name", "") or "").removeprefix("models/")
+        resp = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": api_key, "pageSize": 100},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        for m in resp.json().get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = (m.get("name") or "").removeprefix("models/")
             lower = name.lower()
             if "gemini" not in lower:
                 continue
             if any(bad in lower for bad in excluded):
-                continue
-            actions = getattr(m, "supported_actions", None) or []
-            if actions and "generateContent" not in actions:
                 continue
             found.append(name)
     except Exception as exc:
         print(f"[WARN] 动态获取 Gemini 模型列表失败: {exc}", file=sys.stderr)
         return []
 
-    def score(model_name: str) -> tuple[float, int, int, str]:
+    def ver_key(model_name: str) -> tuple[float, int, str]:
         lower = model_name.lower()
         match = re.search(r"gemini-(\d+(?:\.\d+)?)", lower)
         ver = float(match.group(1)) if match else 0.0
-        # 优先非 lite，其次 pro/旗舰 > flash > lite
-        tier = 2
-        if "lite" in lower or "nano" in lower:
-            tier = 0
-        elif "flash" in lower:
-            tier = 1
-        # 稳定版略优先于 exp
-        is_stable = 0 if ("exp" in lower or "experimental" in lower) else 1
-        return (ver, tier, is_stable, model_name)
+        is_stable = 0 if ("exp" in lower or "preview" in lower) else 1
+        return (ver, is_stable, model_name)
 
-    found.sort(key=score, reverse=True)
-    print(f"[INFO] 发现可用 Gemini 模型（前 6 个）: {found[:6]}")
-    return found[:6]
+    pro_models = sorted(
+        [m for m in found if "flash" not in m.lower() and "lite" not in m.lower()],
+        key=ver_key,
+        reverse=True,
+    )
+    flash_models = sorted(
+        [m for m in found if "flash" in m.lower() and "lite" not in m.lower()],
+        key=ver_key,
+        reverse=True,
+    )
+    lite_models = sorted(
+        [m for m in found if "lite" in m.lower()],
+        key=ver_key,
+        reverse=True,
+    )
+
+    # 交错选取：先试最新旗舰(最多2个)，立刻紧跟最新 Flash(最多4个)，最后 Lite(最多2个)，确保免费层必通且最聪明
+    ordered = list(dict.fromkeys([*pro_models[:2], *flash_models[:4], *lite_models[:2]]))
+    print(f"[INFO] 发现支持 generateContent 的 Gemini 模型共 {len(found)} 个，优选队列: {ordered}")
+    return ordered
 
 
 def generate_with_gemini(prompt: str) -> tuple[str, str]:
@@ -370,27 +388,21 @@ def generate_with_gemini(prompt: str) -> tuple[str, str]:
     preferred = os.getenv("GEMINI_MODEL", "").strip()
     enable_search = os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in ("1", "true", "yes")
 
-    client = genai.Client(api_key=api_key)
-    discovered = discover_gemini_models(client)
-    models = list(
-        dict.fromkeys(
-            m
-            for m in [
-                preferred,
-                *discovered,
-                "gemini-2.5-flash",
-            ]
-            if m
-        )
-    )
+    discovered = discover_gemini_models(api_key)
+    models = list(dict.fromkeys(m for m in [preferred, *discovered] if m))
+    if not models:
+        raise RuntimeError("当前 GEMINI_API_KEY 未查询到任何支持 generateContent 的 Gemini 模型")
 
+    client = genai.Client(api_key=api_key)
     plan: list[tuple[str, bool]] = []
-    for m in models:
-        if enable_search:
+    # 先用联网搜索试前 2 个最佳模型，再不带搜索依次尝试所有优选模型
+    if enable_search:
+        for m in models[:2]:
             plan.append((m, True))
+    for m in models:
         plan.append((m, False))
 
-    last_err: Exception | None = None
+    errors: list[str] = []
     for model, use_search in plan:
         try:
             print(f"[INFO] 尝试 Gemini 模型: {model} (search={use_search})")
@@ -410,10 +422,11 @@ def generate_with_gemini(prompt: str) -> tuple[str, str]:
                 print(f"[OK] Gemini 生成成功 ({tag})")
                 return text, tag
         except Exception as exc:
+            short_err = str(exc).splitlines()[0][:80]
             print(f"[WARN] Gemini ({model}, search={use_search}) 调用失败: {exc}", file=sys.stderr)
-            last_err = exc
+            errors.append(f"{model}:{short_err}")
 
-    raise RuntimeError(f"Gemini 调用失败: {last_err}")
+    raise RuntimeError(" | ".join(errors[:2]))
 
 
 def generate_with_openai(prompt: str) -> str:
