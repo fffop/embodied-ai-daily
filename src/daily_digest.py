@@ -23,8 +23,8 @@ from typing import Any
 
 import requests
 
-# 默认使用用户当前时区（UTC-7）；可通过环境变量 TZ_OFFSET_HOURS 调整（例如北京时间设为 8）
-DEFAULT_TZ_OFFSET = int(os.getenv("TZ_OFFSET_HOURS", "-7"))
+# 默认使用北京时间（UTC+8）；可通过环境变量 TZ_OFFSET_HOURS 调整
+DEFAULT_TZ_OFFSET = int(os.getenv("TZ_OFFSET_HOURS", "8"))
 
 EMBODIED_KEYWORDS = (
     "robot",

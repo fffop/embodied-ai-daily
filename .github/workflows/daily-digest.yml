@@ -3,9 +3,8 @@ name: Embodied AI Daily Digest
 on:
   schedule:
     # GitHub Actions 使用 UTC 时间：
-    # 0 16 * * * = 美国山地标准时间 (UTC-7) 每天上午 9:00（北京时间次日 00:00）
-    # 如需改成北京时间每天上午 9:00，请改为：'0 1 * * *'
-    - cron: '0 16 * * *'
+    # 0 1 * * * = 北京时间 (UTC+8) 每天上午 9:00
+    - cron: '0 1 * * *'
   workflow_dispatch:
 
 permissions:
@@ -50,6 +49,6 @@ jobs:
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL || '' }}
           # 供 GitHub 开源仓库检索提高速率限制
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 日期显示时区偏移（默认 -7 为美国山地时间；北京时间请设为 8）
-          TZ_OFFSET_HOURS: ${{ vars.TZ_OFFSET_HOURS || '-7' }}
+          # 日期显示时区偏移（默认 8 为北京时间 UTC+8）
+          TZ_OFFSET_HOURS: ${{ vars.TZ_OFFSET_HOURS || '8' }}
         run: python src/daily_digest.py
