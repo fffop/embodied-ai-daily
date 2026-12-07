@@ -38,9 +38,9 @@ jobs:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           WEBHOOK_TYPE: ${{ vars.WEBHOOK_TYPE || '' }}
-          # 大模型配置（推荐：AI Studio 未绑卡免费项目 Key，优先 gemini-2.5-pro，自动回退 gemini-2.5-flash）
+          # 大模型配置（留空 GEMINI_MODEL 将自动发现当前 Key 可用的最新最强 Gemini 模型）
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-2.5-pro' }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || '' }}
           GEMINI_ENABLE_SEARCH: ${{ vars.GEMINI_ENABLE_SEARCH || 'true' }}
           # 备选：自定义 OpenAI 兼容模型（如 OpenRouter / DeepSeek）
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}

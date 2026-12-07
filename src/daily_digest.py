@@ -305,6 +305,60 @@ def build_prompt(
 """
 
 
+import re
+
+
+def discover_gemini_models(client: Any) -> list[str]:
+    """动态查询当前 API Key 可用的最新 Gemini 文本生成模型，并按版本与能力排序。"""
+    excluded = (
+        "embedding",
+        "imagen",
+        "veo",
+        "tts",
+        "audio",
+        "live",
+        "computer-use",
+        "aqa",
+        "robotics",
+        "vision",
+        "image",
+    )
+    found: list[str] = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").removeprefix("models/")
+            lower = name.lower()
+            if "gemini" not in lower:
+                continue
+            if any(bad in lower for bad in excluded):
+                continue
+            actions = getattr(m, "supported_actions", None) or []
+            if actions and "generateContent" not in actions:
+                continue
+            found.append(name)
+    except Exception as exc:
+        print(f"[WARN] 动态获取 Gemini 模型列表失败: {exc}", file=sys.stderr)
+        return []
+
+    def score(model_name: str) -> tuple[float, int, int, str]:
+        lower = model_name.lower()
+        match = re.search(r"gemini-(\d+(?:\.\d+)?)", lower)
+        ver = float(match.group(1)) if match else 0.0
+        # 优先非 lite，其次 pro/旗舰 > flash > lite
+        tier = 2
+        if "lite" in lower or "nano" in lower:
+            tier = 0
+        elif "flash" in lower:
+            tier = 1
+        # 稳定版略优先于 exp
+        is_stable = 0 if ("exp" in lower or "experimental" in lower) else 1
+        return (ver, tier, is_stable, model_name)
+
+    found.sort(key=score, reverse=True)
+    print(f"[INFO] 发现可用 Gemini 模型（前 6 个）: {found[:6]}")
+    return found[:6]
+
+
 def generate_with_gemini(prompt: str) -> tuple[str, str]:
     from google import genai
     from google.genai import types
@@ -316,25 +370,26 @@ def generate_with_gemini(prompt: str) -> tuple[str, str]:
     preferred = os.getenv("GEMINI_MODEL", "").strip()
     enable_search = os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in ("1", "true", "yes")
 
-    # 针对 AI Studio 免费项目：依次尝试旗舰联网 -> Flash 联网 -> Flash 纯总结 -> Flash-Lite 纯总结
-    plan: list[tuple[str, bool]] = []
-    if preferred:
-        if enable_search:
-            plan.append((preferred, True))
-        plan.append((preferred, False))
-    if enable_search:
-        plan.extend([("gemini-2.5-pro", True), ("gemini-2.5-flash", True)])
-    plan.extend(
-        [
-            ("gemini-2.5-flash", False),
-            ("gemini-2.5-flash-lite", False),
-            ("gemini-2.0-flash", False),
-        ]
-    )
-    # 去重保序
-    plan = list(dict.fromkeys(plan))
-
     client = genai.Client(api_key=api_key)
+    discovered = discover_gemini_models(client)
+    models = list(
+        dict.fromkeys(
+            m
+            for m in [
+                preferred,
+                *discovered,
+                "gemini-2.5-flash",
+            ]
+            if m
+        )
+    )
+
+    plan: list[tuple[str, bool]] = []
+    for m in models:
+        if enable_search:
+            plan.append((m, True))
+        plan.append((m, False))
+
     last_err: Exception | None = None
     for model, use_search in plan:
         try:
