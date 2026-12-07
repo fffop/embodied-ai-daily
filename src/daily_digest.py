@@ -185,11 +185,52 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
     return repos
 
 
+def fetch_industry_news(limit: int = 8) -> list[dict[str, str]]:
+    """通过免费 RSS 抓取具身智能/人形机器人最新行业动态。"""
+    url = "https://news.google.com/rss/search"
+    params = {
+        "q": '("embodied AI" OR "humanoid robot" OR "dexterous manipulation" OR "VLA robot") when:3d',
+        "hl": "en-US",
+        "gl": "US",
+        "ceid": "US:en",
+    }
+    try:
+        resp = requests.get(
+            url,
+            params=params,
+            timeout=20,
+            headers={"User-Agent": "embodied-ai-daily/1.0"},
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except Exception as exc:
+        print(f"[WARN] 行业新闻 RSS 抓取失败: {exc}", file=sys.stderr)
+        return []
+
+    news: list[dict[str, str]] = []
+    for item in root.findall("./channel/item")[:limit]:
+        title = " ".join((item.findtext("title") or "").split())
+        link = (item.findtext("link") or "").strip()
+        pub_date = (item.findtext("pubDate") or "").strip()
+        if not title or not link:
+            continue
+        news.append(
+            {
+                "source": "Industry News",
+                "title": title,
+                "date": pub_date[:16],
+                "url": link,
+            }
+        )
+    return news
+
+
 def build_prompt(
     today: str,
     arxiv_papers: list[dict[str, str]],
     hf_papers: list[dict[str, str]],
     github_repos: list[dict[str, str]],
+    industry_news: list[dict[str, str]],
     use_web_search: bool,
 ) -> str:
     context_payload = json.dumps(
@@ -198,6 +239,7 @@ def build_prompt(
             "arxiv_cs_ro": arxiv_papers[:20],
             "huggingface_daily_papers": hf_papers[:10],
             "github_active_repos": github_repos[:8],
+            "industry_news": industry_news[:8],
         },
         ensure_ascii=False,
         indent=2,
@@ -289,6 +331,64 @@ def generate_with_openai(prompt: str) -> str:
     if not text:
         raise RuntimeError("OpenAI 兼容接口返回内容为空")
     return text
+
+
+def generate_with_github_models(prompt: str) -> str:
+    """使用 GitHub Actions 自动注入的 GITHUB_TOKEN 免费调用 GitHub Models（无需申请 API Key）。"""
+    from openai import OpenAI
+
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("缺少 GITHUB_TOKEN（在 GitHub Actions 中会自动注入）")
+
+    model = os.getenv("GITHUB_MODEL", "openai/gpt-4o-mini").strip()
+    client = OpenAI(
+        api_key=token,
+        base_url="https://models.github.ai/inference",
+    )
+    resp = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": "你是资深具身智能研究员，擅长用简洁高密度的简体中文撰写每日技术与行业简报。"},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.4,
+    )
+    text = (resp.choices[0].message.content or "").strip()
+    if not text:
+        raise RuntimeError("GitHub Models 返回内容为空")
+    return text
+
+
+def generate_fallback_digest(
+    today: str,
+    arxiv_papers: list[dict[str, str]],
+    hf_papers: list[dict[str, str]],
+    github_repos: list[dict[str, str]],
+    industry_news: list[dict[str, str]],
+) -> str:
+    """无模型或临时限流时的兜底规则生成，保证每日推送不中断。"""
+    top_item = (hf_papers[0] if hf_papers else None) or (arxiv_papers[0] if arxiv_papers else None)
+    lines = [f"# 具身智能每日推荐（{today}）", "", "## 今日最值得读（Top Pick）"]
+    if top_item:
+        lines.append(f"### {top_item['title']}")
+        lines.append(f"- **来源**：{top_item['source']}")
+        if top_item.get("summary"):
+            lines.append(f"- **摘要**：{top_item['summary'][:260]}...")
+        lines.append(f"- **直达链接**：{top_item['url']}")
+    else:
+        lines.append("今日暂无新抓取到的论文条目。")
+
+    lines.extend(["", "## 今日精选速览"])
+    for p in arxiv_papers[:3]:
+        if top_item and p["title"] == top_item["title"]:
+            continue
+        lines.append(f"- **[arXiv]** {p['title']} — {p['url']}")
+    for r in github_repos[:2]:
+        lines.append(f"- **[开源]** `{r['name']}` (★{r['stars']})：{r['description']} — {r['url']}")
+    for n in industry_news[:2]:
+        lines.append(f"- **[行业]** {n['title']} — {n['url']}")
+    return "\n".join(lines)
 
 
 def detect_webhook_type(webhook_url: str, explicit_type: str = "") -> str:
@@ -466,27 +566,47 @@ def main() -> None:
     arxiv_papers = fetch_arxiv_papers(max_results=25)
     hf_papers = fetch_hf_daily_papers(limit=12)
     github_repos = fetch_github_repos(limit=8)
+    industry_news = fetch_industry_news(limit=8)
     print(
-        f"[INFO] 抓取完成: arXiv={len(arxiv_papers)}, HF={len(hf_papers)}, GitHub={len(github_repos)}"
+        f"[INFO] 抓取完成: arXiv={len(arxiv_papers)}, HF={len(hf_papers)}, "
+        f"GitHub={len(github_repos)}, News={len(industry_news)}"
     )
 
     provider = os.getenv("LLM_PROVIDER", "").strip().lower()
     if not provider:
-        provider = "gemini" if os.getenv("GEMINI_API_KEY") else "openai"
+        if os.getenv("GEMINI_API_KEY", "").strip():
+            provider = "gemini"
+        elif os.getenv("OPENAI_API_KEY", "").strip():
+            provider = "openai"
+        elif os.getenv("GITHUB_TOKEN", "").strip():
+            provider = "github"
+        else:
+            provider = "fallback"
 
     use_web_search = provider == "gemini" and os.getenv("GEMINI_ENABLE_SEARCH", "true").lower() in (
         "1",
         "true",
         "yes",
     )
-    prompt = build_prompt(today, arxiv_papers, hf_papers, github_repos, use_web_search=use_web_search)
+    prompt = build_prompt(
+        today, arxiv_papers, hf_papers, github_repos, industry_news, use_web_search=use_web_search
+    )
 
-    if provider == "gemini":
-        digest = generate_with_gemini(prompt)
-    elif provider == "openai":
-        digest = generate_with_openai(prompt)
-    else:
-        raise ValueError(f"不支持的 LLM_PROVIDER: {provider}（可选 gemini 或 openai）")
+    print(f"[INFO] 使用生成引擎: {provider}")
+    try:
+        if provider == "gemini":
+            digest = generate_with_gemini(prompt)
+        elif provider == "openai":
+            digest = generate_with_openai(prompt)
+        elif provider == "github":
+            digest = generate_with_github_models(prompt)
+        elif provider == "fallback":
+            digest = generate_fallback_digest(today, arxiv_papers, hf_papers, github_repos, industry_news)
+        else:
+            raise ValueError(f"不支持的 LLM_PROVIDER: {provider}（可选 github / gemini / openai / fallback）")
+    except Exception as exc:
+        print(f"[WARN] 模型生成失败 ({exc})，已自动切换规则兜底模式", file=sys.stderr)
+        digest = generate_fallback_digest(today, arxiv_papers, hf_papers, github_repos, industry_news)
 
     if args.dry_run:
         with open("digest_preview.md", "w", encoding="utf-8") as f:

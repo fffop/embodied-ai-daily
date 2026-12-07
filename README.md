@@ -22,15 +22,16 @@ git push -u origin main
 - **钉钉**：群设置 → 智能群助手 → 添加自定义机器人 → 安全设置建议选「加签」（复制 Webhook 地址与 `SEC...` 密钥），或选自定义关键词添加 `具身智能`。
 - **企业微信**：群设置 → 群机器人 → 添加机器人 → 复制 Webhook 地址。
 
-### 3. 在 GitHub 仓库配置 Secrets
-打开仓库页面 → **Settings** → **Secrets and variables** → **Actions** → **Repository secrets**，新增以下密钥：
+### 3. 在 GitHub 仓库配置 Secrets（只需填 1 个！）
+打开仓库页面 → **Settings** → **Secrets and variables** → **Actions** → **Repository secrets**，新增：
 
 | Secret 名称 | 必填 | 说明 |
 | --- | --- | --- |
-| `WEBHOOK_URL` | 必填 | 飞书 / 钉钉 / 企业微信机器人 Webhook URL |
-| `GEMINI_API_KEY` | 二选一（推荐） | [Google AI Studio](https://aistudio.google.com/apikey) 获取，默认使用 `gemini-2.5-flash` 并开启 Google Search 联网搜索 |
-| `OPENAI_API_KEY` | 二选一 | 若改用 DeepSeek / OpenAI / Qwen 等接口时填写（同时在 Variables 中设置 `LLM_PROVIDER=openai`、`OPENAI_BASE_URL`、`OPENAI_MODEL`） |
-| `WEBHOOK_SECRET` | 可选 | 飞书或钉钉开启签名校验时的密钥 |
+| `WEBHOOK_URL` | **必填** | 飞书 / 钉钉 / 企业微信机器人 Webhook URL |
+| `WEBHOOK_SECRET` | 可选 | 仅飞书或钉钉开启「签名校验」时填写 |
+
+> **免申请大模型 API Key**：工作流默认使用 GitHub Actions 自动注入的 `GITHUB_TOKEN` 免费调用 **GitHub Models**（`openai/gpt-4o-mini`）生成中文日报和 Top Pick，并内置规则兜底，无需额外配置任何大模型 Key。
+> 如以后想切换为 Gemini（带 Google Search）或 DeepSeek/OpenAI，再按需补充 `GEMINI_API_KEY` 或 `OPENAI_API_KEY` 即可。
 
 ### 4. 一键手动测试
 进入仓库 **Actions** 页面 → 左侧选择 **Embodied AI Daily Digest** → 点击右上角 **Run workflow**，约 30 秒后即可在你的飞书/钉钉/企业微信群里收到第一份日报！
