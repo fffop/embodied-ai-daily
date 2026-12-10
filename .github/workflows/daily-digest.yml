@@ -3,8 +3,8 @@ name: Embodied AI Daily Digest
 on:
   schedule:
     # GitHub Actions 使用 UTC 时间：
-    # 0 1 * * * = 北京时间 (UTC+8) 每天上午 9:00
-    - cron: '0 1 * * *'
+    # 53 0 * * * = 北京时间 (UTC+8) 每天上午 08:53（避开整点高峰，约 09:00 左右送达）
+    - cron: '53 0 * * *'
   workflow_dispatch:
 
 permissions:
