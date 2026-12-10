@@ -44,6 +44,12 @@ EMBODIED_KEYWORDS = (
     "teleop",
     "grasp",
     "tactile",
+    "visuotactile",
+    "visuo-tactile",
+    "vision-based tactile",
+    "gelsight",
+    "e-skin",
+    "electronic skin",
     "policy",
 )
 
@@ -53,11 +59,10 @@ def get_today_str() -> str:
     return datetime.now(tz).strftime("%Y-%m-%d")
 
 
-def fetch_arxiv_papers(max_results: int = 25) -> list[dict[str, str]]:
-    """从 arXiv 拉取最新 cs.RO（机器人）论文。"""
+def _query_arxiv(search_query: str, max_results: int, source_label: str) -> list[dict[str, str]]:
     url = "https://export.arxiv.org/api/query"
     params = {
-        "search_query": "cat:cs.RO",
+        "search_query": search_query,
         "start": 0,
         "max_results": max_results,
         "sortBy": "submittedDate",
@@ -73,7 +78,7 @@ def fetch_arxiv_papers(max_results: int = 25) -> list[dict[str, str]]:
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
     except Exception as exc:
-        print(f"[WARN] arXiv 抓取失败: {exc}", file=sys.stderr)
+        print(f"[WARN] arXiv ({source_label}) 抓取失败: {exc}", file=sys.stderr)
         return []
 
     ns = {"atom": "http://www.w3.org/2005/Atom"}
@@ -92,7 +97,7 @@ def fetch_arxiv_papers(max_results: int = 25) -> list[dict[str, str]]:
             continue
         papers.append(
             {
-                "source": "arXiv cs.RO",
+                "source": source_label,
                 "title": title,
                 "authors": ", ".join(authors[:4]) + (" et al." if len(authors) > 4 else ""),
                 "date": published,
@@ -101,6 +106,26 @@ def fetch_arxiv_papers(max_results: int = 25) -> list[dict[str, str]]:
             }
         )
     return papers
+
+
+def fetch_arxiv_papers(max_results: int = 35) -> list[dict[str, str]]:
+    """从 arXiv 拉取最新 cs.RO 论文 + 专项视触觉（visuotactile / tactile sensing）论文并去重。"""
+    tactile_query = (
+        'all:"visuotactile" OR all:"visuo-tactile" OR all:"vision-based tactile" '
+        'OR all:"tactile sensing" OR all:"GelSight"'
+    )
+    tactile_papers = _query_arxiv(tactile_query, max_results=8, source_label="arXiv 视触觉专项")
+    ro_papers = _query_arxiv("cat:cs.RO", max_results=max_results, source_label="arXiv cs.RO")
+
+    seen: set[str] = set()
+    merged: list[dict[str, str]] = []
+    for p in [*tactile_papers, *ro_papers]:
+        key = p["url"].split("v")[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(p)
+    return merged
 
 
 def fetch_hf_daily_papers(limit: int = 12) -> list[dict[str, str]]:
@@ -151,7 +176,7 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
     """从 GitHub 检索近期活跃的具身智能/机器人开源仓库（仅排除极少数无关老库）。"""
     since_pushed = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
     query = (
-        f'(embodied OR "vision-language-action" OR humanoid OR sim2real OR dexterous OR "world action") '
+        f'(embodied OR "vision-language-action" OR humanoid OR sim2real OR dexterous OR visuotactile OR tactile OR gelsight) '
         f"robot pushed:>{since_pushed}"
     )
     url = "https://api.github.com/search/repositories"
@@ -200,14 +225,14 @@ def fetch_industry_news(limit: int = 12) -> list[dict[str, str]]:
     """通过免费 RSS 同时抓取英文 + 中文具身智能/人形机器人最新行业动态。"""
     queries = [
         {
-            "q": '("embodied AI" OR "humanoid robot" OR "dexterous manipulation" OR "VLA robot" OR "Physical Intelligence") when:3d',
+            "q": '("embodied AI" OR "humanoid robot" OR "dexterous manipulation" OR "visuotactile" OR "tactile sensor" OR "VLA robot") when:3d',
             "hl": "en-US",
             "gl": "US",
             "ceid": "US:en",
             "tag": "海外行业",
         },
         {
-            "q": '("具身智能" OR "人形机器人" OR "灵巧手" OR "世界模型 机器人") when:3d',
+            "q": '("具身智能" OR "人形机器人" OR "灵巧手" OR "视触觉" OR "触觉传感器" OR "电子皮肤") when:3d',
             "hl": "zh-CN",
             "gl": "CN",
             "ceid": "CN:zh-Hans",
@@ -308,7 +333,7 @@ def build_prompt(
 ---
 
 📄 **前沿论文速览（4–6 篇）**
-（尽量覆盖 VLA、世界模型、人形机器人控制、灵巧手/操作、Sim2Real、数据/基准等不同方向，每篇 2–3 句干货解读，讲清方法 + 亮点/指标）：
+（尽量覆盖 **视触觉/触觉感知（用户重点关注）**、VLA、世界模型、人形机器人控制、灵巧手/操作、Sim2Real 等不同方向；若当天素材中有高质量视触觉/触觉操作论文请务必优先收录；每篇 2–3 句干货解读，讲清方法 + 亮点/指标）：
 - **【方向】中文概括标题（英文简称）**：核心方法与亮点解读。[arXiv / HF](真实URL)
 
 ---
@@ -661,7 +686,7 @@ def build_feishu_card(title: str, markdown_body: str, footer_note: str = "") -> 
             elements.append({"tag": "hr"})
         elements.append({"tag": "markdown", "content": section})
 
-    note_text = "🤖 Embodied AI Daily · VLA / 人形机器人 / 灵巧手 / 世界模型 / Sim2Real"
+    note_text = "🤖 Embodied AI Daily · VLA / 视触觉 / 人形机器人 / 灵巧手 / 世界模型 / Sim2Real"
     if footer_note:
         note_text = f"{note_text} · {footer_note}"
 
