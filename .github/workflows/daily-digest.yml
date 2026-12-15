@@ -1,10 +1,8 @@
 name: Embodied AI Daily Digest
 
 on:
-  schedule:
-    # GitHub Actions 使用 UTC 时间：
-    # 53 0 * * * = 北京时间 (UTC+8) 每天上午 08:53（避开整点高峰，约 09:00 左右送达）
-    - cron: '53 0 * * *'
+  # GitHub 自带的 schedule 触发经常延迟十几个小时（实测北京时间 08:53 的任务拖到 22:00~24:00 才跑），
+  # 因此改由外部定时器（cron-job.org / 本机 crontab）每天 09:00 通过 API 调用 workflow_dispatch 准时触发。
   workflow_dispatch:
 
 permissions:
