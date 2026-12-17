@@ -14,11 +14,13 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import requests
@@ -175,10 +177,12 @@ EXCLUDED_GITHUB_REPOS = {
 def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
     """从 GitHub 检索近期活跃的具身智能/机器人开源仓库（仅排除极少数无关老库）。"""
     since_pushed = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
-    query = (
-        f'(embodied OR "vision-language-action" OR humanoid OR sim2real OR dexterous OR visuotactile OR tactile OR gelsight) '
-        f"robot pushed:>{since_pushed}"
-    )
+    # GitHub 搜索每条查询最多允许 5 个布尔运算符。
+    queries = [
+        f'({terms}) robot pushed:>{since_pushed}'
+        for terms in ('embodied OR "vision-language-action" OR humanoid OR sim2real',
+                      'dexterous OR visuotactile OR tactile OR gelsight')
+    ]
     url = "https://api.github.com/search/repositories"
     headers = {
         "Accept": "application/vnd.github+json",
@@ -188,21 +192,23 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
 
-    try:
-        resp = requests.get(
-            url,
-            params={"q": query, "sort": "updated", "order": "desc", "per_page": limit + 5},
-            headers=headers,
-            timeout=20,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        print(f"[WARN] GitHub 仓库抓取失败: {exc}", file=sys.stderr)
-        return []
+    items = {}
+    for query in queries:
+        try:
+            resp = requests.get(
+                url,
+                params={"q": query, "sort": "updated", "order": "desc", "per_page": limit + 5},
+                headers=headers,
+                timeout=20,
+            )
+            resp.raise_for_status()
+            for item in resp.json().get("items", []):
+                items[item["full_name"]] = item
+        except Exception as exc:
+            print(f"[WARN] GitHub 仓库抓取失败: {exc}", file=sys.stderr)
 
     repos: list[dict[str, str]] = []
-    for item in data.get("items", []):
+    for item in sorted(items.values(), key=lambda r: r.get("updated_at") or "", reverse=True):
         full_name = item.get("full_name", "")
         if not full_name or full_name in EXCLUDED_GITHUB_REPOS:
             continue
@@ -219,6 +225,61 @@ def fetch_github_repos(limit: int = 8) -> list[dict[str, str]]:
         if len(repos) >= limit:
             break
     return repos
+
+
+PI_MODEL = re.compile(r"(?<![a-zA-Z])(?:π|pi)[ _-]?\d+(?:\.\d+)?", re.I)
+
+
+def fetch_pi_news() -> dict[str, str] | None:
+    """单独检索 PI，优先选择过去 24 小时内明确提到模型版本的报道。"""
+    now = datetime.now(timezone.utc)
+    candidates = []
+    try:
+        resp = requests.get(
+            "https://news.google.com/rss/search",
+            params={"q": '"Physical Intelligence" robot when:1d',
+                    "hl": "en-US", "gl": "US", "ceid": "US:en"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        for item in ET.fromstring(resp.content).findall("./channel/item"):
+            title = " ".join((item.findtext("title") or "").split())
+            link = (item.findtext("link") or "").strip()
+            if not link.startswith("https://") or "Physical Intelligence" not in title:
+                continue
+            try:
+                published = parsedate_to_datetime(item.findtext("pubDate") or "")
+                if not timedelta(0) <= now - published <= timedelta(days=1):
+                    continue
+            except (ValueError, TypeError, OverflowError):
+                continue
+            rank = (bool(PI_MODEL.search(title)), published)
+            candidates.append((rank, {"source": "Physical Intelligence", "title": title, "url": link}))
+    except (requests.RequestException, ET.ParseError) as exc:
+        print(f"[WARN] PI 专项检索失败: {exc}", file=sys.stderr)
+    return max(candidates, key=lambda pair: pair[0])[1] if candidates else None
+
+
+def ensure_pi_news(digest: str, news: dict[str, str] | None) -> str:
+    if not news or news["url"] in digest:
+        return digest
+    model = PI_MODEL.search(news["title"])
+    if model:
+        def normalize(name: str) -> str:
+            return re.sub(r"[ _-]", "", name.lower().replace("π", "pi"))
+
+        if any(normalize(m.group()) == normalize(model.group()) for m in PI_MODEL.finditer(digest)):
+            return digest
+    elif "physical intelligence" in digest.lower():
+        return digest
+    line = f"- **【PI 动态】** {news['title']} · [阅读报道]({news['url']})"
+    for heading in ("🌍 **国内外行业与大厂动态", "📌 **今日精选速览"):
+        start = digest.find(heading)
+        if start >= 0:
+            end = digest.find("\n", start)
+            if end >= 0:
+                return digest[:end] + "\n" + line + digest[end:]
+    return digest + "\n\n---\n\n" + line
 
 
 def fetch_industry_news(limit: int = 12) -> list[dict[str, str]]:
@@ -315,6 +376,7 @@ def build_prompt(
     return f"""你是资深具身智能（Embodied AI）研究与产业首席分析师。请生成今天的《具身智能每日推荐（{today}）》，全程使用简体中文，内容要**丰富、硬核、有洞察力**（总字数约 1800–2600 字，像一份高质量的每日研究内参）。
 
 {search_instruction}
+若候选中有来源为 Physical Intelligence 的报道，请务必收录，保留具体模型版本和原链接，同一事件只写一次。
 
 【飞书卡片排版硬性要求】
 1. **绝对不要使用 `#`、`##`、`###` 标题语法**（飞书卡片不渲染 `#`），全部用 **加粗标题 + Emoji**。
@@ -858,6 +920,15 @@ def send_to_webhook(today: str, markdown_body: str, footer_note: str = "") -> No
 
 
 def run_self_test() -> None:
+    pi = {"source": "Physical Intelligence", "title": "Physical Intelligence releases π1",
+          "url": "https://www.pi.website/blog/pi1"}
+    sample_digest = "🌍 **国内外行业与大厂动态**\n- 上一代 π0.7"
+    assert ensure_pi_news(sample_digest, None) == sample_digest
+    assert ensure_pi_news("今日发布 Pi1", pi) == "今日发布 Pi1"
+    enriched = ensure_pi_news(sample_digest, pi)
+    assert pi["url"] in enriched and ensure_pi_news(enriched, pi) == enriched
+    fallback = generate_fallback_digest("2026-12-17", [], [], [], [pi])
+    assert ensure_pi_news(fallback, pi) == fallback
     assert detect_webhook_type("https://open.feishu.cn/open-apis/bot/v2/hook/abc") == "feishu"
     assert detect_webhook_type("https://oapi.dingtalk.com/robot/send?access_token=abc") == "dingtalk"
     assert detect_webhook_type("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc") == "wecom"
@@ -890,6 +961,10 @@ def main() -> None:
     hf_papers = fetch_hf_daily_papers(limit=15)
     github_repos = fetch_github_repos(limit=12)
     industry_news = fetch_industry_news(limit=12)
+    pi_news = fetch_pi_news()
+    if pi_news:
+        print(f"[INFO] PI 专项候选: {pi_news['title']}")
+        industry_news.insert(0, pi_news)
     print(
         f"[INFO] 抓取完成: arXiv={len(arxiv_papers)}, HF={len(hf_papers)}, "
         f"GitHub={len(github_repos)}, News={len(industry_news)}"
@@ -935,6 +1010,7 @@ def main() -> None:
         digest = generate_fallback_digest(today, arxiv_papers, hf_papers, github_repos, industry_news)
         footer_note = f"模型回退：{str(exc)[:60]}"
 
+    digest = ensure_pi_news(digest, pi_news)
     if args.dry_run:
         with open("digest_preview.md", "w", encoding="utf-8") as f:
             f.write(digest)
